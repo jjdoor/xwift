@@ -256,3 +256,132 @@ test('non-string input does not throw', () => {
   assert.doesNotThrow(() => parseXml(undefined));
   assert.doesNotThrow(() => parseXml(123));
 });
+
+// ---------------------------------------------------------------------------
+// Regression: significant whitespace in mixed content (audit FMT-01/02, PS-3)
+// ---------------------------------------------------------------------------
+
+test('mixed content preserves significant whitespace (pretty + minify)', () => {
+  const xml = '<p>Hello <b>world</b> and <i>more</i>!</p>';
+  assert.strictEqual(fmt(xml), xml);
+  assert.strictEqual(fmt(xml, { minify: true }), xml);
+});
+
+test('mixed content with no separating spaces is not fused', () => {
+  assert.strictEqual(fmt('<p>file<b>name</b>.txt</p>', { minify: true }), '<p>file<b>name</b>.txt</p>');
+});
+
+test('text adjacent to CDATA keeps boundary whitespace', () => {
+  const xml = '<a>pre <![CDATA[mid]]> post</a>';
+  assert.strictEqual(fmt(xml), xml);
+  assert.strictEqual(fmt(xml, { minify: true }), xml);
+});
+
+test('lone text child is still trimmed (existing convention)', () => {
+  assert.strictEqual(fmt('<a>  hello  </a>'), '<a>hello</a>');
+});
+
+// ---------------------------------------------------------------------------
+// Regression: xml:space="preserve" (audit FMT-03)
+// ---------------------------------------------------------------------------
+
+test('xml:space=preserve keeps leading/trailing whitespace', () => {
+  assert.strictEqual(fmt('<pre xml:space="preserve">  a  </pre>'), '<pre xml:space="preserve">  a  </pre>');
+});
+
+test('xml:space=preserve does not collapse a whitespace-only element', () => {
+  assert.strictEqual(fmt('<pre xml:space="preserve">   </pre>'), '<pre xml:space="preserve">   </pre>');
+});
+
+test('xml:space=preserve is inherited by descendants', () => {
+  const xml = '<r xml:space="preserve"><c>  x  </c></r>';
+  assert.strictEqual(fmt(xml), xml);
+});
+
+// ---------------------------------------------------------------------------
+// Regression: DOCTYPE quote handling (audit PS-1)
+// ---------------------------------------------------------------------------
+
+test('DOCTYPE with a quoted ] in the internal subset round-trips', () => {
+  const xml = '<!DOCTYPE r [ <!ENTITY x "a ] b"> ]><r/>';
+  const { document, errors } = parseXml(xml);
+  assert.deepStrictEqual(errors, []);
+  assert.ok(serializeDocument(document).startsWith('<!DOCTYPE r [ <!ENTITY x "a ] b"> ]>'));
+});
+
+test('DOCTYPE with a quoted > in a SYSTEM literal round-trips', () => {
+  ok('<!DOCTYPE r SYSTEM "u>x"><r/>');
+});
+
+// ---------------------------------------------------------------------------
+// Regression: deep nesting does not overflow the serializer (audit PS-2)
+// ---------------------------------------------------------------------------
+
+test('serializing deeply nested elements does not throw', () => {
+  const D = 8000;
+  const xml = '<a>'.repeat(D) + 'x' + '</a>'.repeat(D);
+  const { document, errors } = parseXml(xml);
+  assert.deepStrictEqual(errors, []);
+  assert.doesNotThrow(() => serializeDocument(document));
+});
+
+// ---------------------------------------------------------------------------
+// Regression: namespace prefix vs Object.prototype member names (audit NS-1)
+// ---------------------------------------------------------------------------
+
+test('unbound prefix named like an Object.prototype member is still flagged', () => {
+  for (const p of ['toString', 'constructor', 'hasOwnProperty', 'valueOf', '__proto__']) {
+    assert.ok(errs(`<${p}:bar/>`).some((m) => new RegExp(`prefix "${p}" is not bound`).test(m)),
+      `expected unbound error for prefix ${p}`);
+  }
+  assert.ok(errs('<r toString:a="1"/>').some((m) => /prefix "toString" is not bound/.test(m)));
+});
+
+test('a declared prototype-named prefix binds correctly', () => {
+  ok('<r xmlns:toString="urn:x"><toString:c/></r>');
+  ok('<r xmlns:__proto__="urn:x"><__proto__:c/></r>');
+});
+
+// ---------------------------------------------------------------------------
+// Regression: entity / encoding edge cases (audit PEE-1..4)
+// ---------------------------------------------------------------------------
+
+test('numeric refs to illegal XML control chars are left literal', () => {
+  assert.strictEqual(decodeEntities('&#0;'), '&#0;');
+  assert.strictEqual(decodeEntities('&#x1;'), '&#x1;');
+  assert.strictEqual(decodeEntities('&#xC;'), '&#xC;');
+  assert.strictEqual(decodeEntities('&#xFFFF;'), '&#xFFFF;');
+  // legal characters still decode
+  assert.strictEqual(decodeEntities('&#65;'), 'A');
+  assert.strictEqual(decodeEntities('&#x9;'), '\t');
+  assert.strictEqual(decodeEntities('&#xE000;'), '');
+});
+
+test('leading BOM before the XML declaration is not an error', () => {
+  assert.deepStrictEqual(parseXml('﻿<?xml version="1.0"?><a/>').errors, []);
+});
+
+test('lone CR is counted as a line break for error positions', () => {
+  const e = parseXml('<root>\r</bad>').errors.find((x) => /no matching start tag/.test(x.message));
+  assert.strictEqual(e.line, 2);
+});
+
+test('bare & is flagged; valid references and undeclared named entities are not', () => {
+  assert.ok(errs('<a>AT&T</a>').some((m) => /unescaped '&'/.test(m)));
+  assert.ok(errs('<a t="x & y"/>').some((m) => /unescaped '&'/.test(m)));
+  assert.deepStrictEqual(parseXml('<a>a &amp; b &#65; c</a>').errors, []);
+  assert.deepStrictEqual(parseXml('<a>&foo;</a>').errors, []); // undeclared: left literal, not flagged
+});
+
+// ---------------------------------------------------------------------------
+// Regression: malformed-markup diagnostics (audit PS-4, PS-5)
+// ---------------------------------------------------------------------------
+
+test('stray / in a start tag is flagged but recovered', () => {
+  assert.ok(errs('<a x="1"/y="2">t</a>').some((m) => /unexpected '\/' in start tag/.test(m)));
+  ok('<a href="http://example.com/path"/>'); // a / inside a quoted value is fine
+});
+
+test("literal ]]> in content is flagged", () => {
+  assert.ok(errs('<root>foo ]]> bar</root>').some((m) => /not allowed in content/.test(m)));
+});

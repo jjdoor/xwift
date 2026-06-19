@@ -167,14 +167,19 @@ function renderStats() {
 }
 
 function countNodes(doc) {
+  // Iterative (explicit stack) so a deeply-nested tree can't overflow the stack.
   let elements = 0;
-  let depth = 0;
-  const walk = (node, d) => {
-    if (node.type === 'element') { elements++; if (d > depth) depth = d; }
-    if (node.children) for (const c of node.children) walk(c, d + 1);
-  };
-  if (doc) walk(doc, -1);
-  return { elements, depth: depth + 1 > 0 ? depth + 1 : 0 };
+  let maxDepth = -1;
+  if (doc) {
+    const stack = [{ node: doc, d: -1 }];
+    while (stack.length) {
+      const { node, d } = stack.pop();
+      if (node.type === 'element') { elements++; if (d > maxDepth) maxDepth = d; }
+      const kids = node.children;
+      if (kids) for (let i = 0; i < kids.length; i++) stack.push({ node: kids[i], d: d + 1 });
+    }
+  }
+  return { elements, depth: maxDepth + 1 };
 }
 
 function renderErrors(errors) {
@@ -229,7 +234,12 @@ function renderTree(expandDepth) {
   const root = $('#tree');
   root.textContent = '';
   if (!state.tree) return;
-  for (const child of state.tree.children) root.appendChild(buildNode(child, 0, expandDepth));
+  try {
+    for (const child of state.tree.children) root.appendChild(buildNode(child, 0, expandDepth));
+  } catch (e) {
+    root.textContent = '';
+    setStats('document too large or deeply nested to render fully');
+  }
 }
 
 function meaningfulChildren(node) {
@@ -350,7 +360,13 @@ function formattedText() {
 
 function renderSource() {
   if (!state.tree) return;
-  const text = formattedText();
+  let text;
+  try {
+    text = formattedText();
+  } catch (e) {
+    setStats('document too large to format');
+    return;
+  }
   const code = $('#code');
   const gutter = $('#gutter');
   code.textContent = '';

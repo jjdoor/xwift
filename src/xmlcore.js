@@ -11,10 +11,12 @@
  *   2. collecting precise well-formedness errors with line/column, so the viewer
  *      can tell you *where* the XML is wrong instead of dumping raw text.
  *
- * Pretty-printing is whitespace-normalizing (insignificant whitespace between
- * elements is replaced by indentation) but otherwise loss-free: element text,
- * entities, CDATA, comments and PIs are re-emitted from their raw source spans,
- * so `&amp;`, `<![CDATA[…]]>` and friends survive a round-trip intact.
+ * Pretty-printing normalizes only INSIGNIFICANT whitespace — indentation between
+ * elements, and the leading/trailing whitespace of an element whose sole child is
+ * text. SIGNIFICANT text is preserved verbatim: mixed content (text interleaved
+ * with child elements), text adjacent to CDATA, and anything under
+ * xml:space="preserve" round-trip byte-for-byte, along with entities, CDATA,
+ * comments and PIs (all re-emitted from their raw source spans).
  */
 
 'use strict';
@@ -23,14 +25,23 @@
 // Entities (for display decoding only — serialization preserves raw spans)
 // ---------------------------------------------------------------------------
 
-// XML predefines exactly these five. Everything else must be declared in a DTD;
-// an undeclared `&foo;` is a well-formedness error, which we flag but tolerate.
+// XML predefines exactly these five. An undeclared named entity (`&foo;`) is left
+// literal for display (we don't resolve a DTD); a bare `&` that introduces no
+// valid reference IS flagged as a well-formedness error during parsing.
 const PREDEFINED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
+// A code point is a legal XML 1.0 character (§2.2) iff it is in one of these
+// ranges. Tab/LF/CR plus the printable ranges; surrogates, most C0 controls and
+// the noncharacters U+FFFE/U+FFFF are NOT valid and are not decoded.
+function isXmlChar(code) {
+  return code === 0x9 || code === 0xa || code === 0xd ||
+    (code >= 0x20 && code <= 0xd7ff) ||
+    (code >= 0xe000 && code <= 0xfffd) ||
+    (code >= 0x10000 && code <= 0x10ffff);
+}
+
 function safeFromCodePoint(code) {
-  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return '';
-  // Surrogate range is not a valid XML character.
-  if (code >= 0xd800 && code <= 0xdfff) return '';
+  if (!Number.isFinite(code) || !isXmlChar(code)) return '';
   try {
     return String.fromCodePoint(code);
   } catch {
@@ -59,9 +70,27 @@ function decodeEntities(s) {
 function computeLineStarts(text) {
   const starts = [0];
   for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10 /* \n */) starts.push(i + 1);
+    const c = text.charCodeAt(i);
+    // \n, or \r not followed by \n (so CRLF counts as one break) — XML §2.11.
+    if (c === 10 /* \n */ || (c === 13 /* \r */ && text.charCodeAt(i + 1) !== 10)) {
+      starts.push(i + 1);
+    }
   }
   return starts;
+}
+
+// Anchored at a `&`: does a syntactically valid entity reference start here?
+// A `&` in content that does NOT begin one is a §2.4 well-formedness error.
+const REF_AT_AMP = /^&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z_][A-Za-z0-9._-]*);/;
+
+// Flag every bare `&` (one not introducing a valid reference) in a content span.
+function reportBareAmp(raw, baseIndex, err) {
+  if (raw.indexOf('&') === -1) return;
+  for (let idx = raw.indexOf('&'); idx !== -1; idx = raw.indexOf('&', idx + 1)) {
+    if (!REF_AT_AMP.test(raw.slice(idx, idx + 64))) {
+      err("unescaped '&' — use &amp; or a valid entity/character reference", baseIndex + idx);
+    }
+  }
 }
 
 function makeLocator(lineStarts) {
@@ -106,6 +135,10 @@ function parseAttributes(src, baseIndex, locate, errors) {
     if (m[3] !== undefined) {
       rawVal = m[3];
       if (rawVal[0] === '"' || rawVal[0] === "'") rawVal = rawVal.slice(1, -1);
+      reportBareAmp(rawVal, baseIndex + m.index, (msg, idx) => {
+        const p = locate(idx);
+        errors.push({ message: msg, line: p.line, col: p.col });
+      });
     } else {
       // Attribute with no value — not well-formed XML (that's an SGML/HTML-ism).
       const p = locate(baseIndex + m.index);
@@ -135,6 +168,7 @@ const XMLNS_NS = 'http://www.w3.org/2000/xmlns/';
 
 function parseXml(text) {
   if (typeof text !== 'string') text = String(text == null ? '' : text);
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1); // a leading BOM is not content
 
   const lineStarts = computeLineStarts(text);
   const locate = makeLocator(lineStarts);
@@ -146,8 +180,9 @@ function parseXml(text) {
 
   const document = { type: 'document', children: [] };
   const stack = [document];
-  // Namespace scopes run parallel to the element stack.
-  const nsStack = [{ xml: XML_NS, xmlns: XMLNS_NS, '': '' }];
+  // Namespace scopes run parallel to the element stack. Maps (not plain objects)
+  // so a prefix named like an Object.prototype member can't masquerade as bound.
+  const nsStack = [new Map([['xml', XML_NS], ['xmlns', XMLNS_NS], ['', '']])];
   const top = () => stack[stack.length - 1];
   const push = (node) => top().children.push(node);
 
@@ -165,6 +200,9 @@ function parseXml(text) {
       const raw = text.slice(i, end);
       if (stack.length > 1) {
         push({ type: 'text', value: raw });
+        reportBareAmp(raw, i, err);
+        const bad = raw.indexOf(']]>');
+        if (bad !== -1) err("literal ']]>' is not allowed in content", i + bad);
       } else if (/[^\s]/.test(raw)) {
         err('text is not allowed outside the root element', i);
       }
@@ -205,10 +243,13 @@ function parseXml(text) {
       // DOCTYPE (with possible internal subset) or other declaration.
       if (/^<!DOCTYPE/i.test(text.slice(i, i + 9))) {
         let depth = 0;
+        let dq = '';
         let j = i + 2;
         while (j < n) {
           const c = text[j];
-          if (c === '[') depth++;
+          if (dq) { if (c === dq) dq = ''; } // ] and > inside a quoted literal are data
+          else if (c === '"' || c === "'") dq = c;
+          else if (c === '[') depth++;
           else if (c === ']') depth--;
           else if (c === '>' && depth <= 0) break;
           j++;
@@ -264,22 +305,32 @@ function parseXml(text) {
       if (!name) { err('malformed start tag (no element name)', i); i = j + 1; continue; }
       if (!NAME_RE.test(name)) err(`invalid element name "${name}"`, i);
 
-      const attrs = parseAttributes(inner.slice(name.length), i + 1 + name.length, locate, errors);
+      const attrRegion = inner.slice(name.length);
+      // A stray '/' (the trailing self-close slash is already stripped) outside
+      // any quoted value is malformed — flag it but recover.
+      for (let k = 0, sq = ''; k < attrRegion.length; k++) {
+        const c = attrRegion[k];
+        if (sq) { if (c === sq) sq = ''; }
+        else if (c === '"' || c === "'") sq = c;
+        else if (c === '/') { err(`unexpected '/' in start tag <${name}>`, i); break; }
+      }
 
-      // Build this element's namespace scope from xmlns declarations.
-      const scope = Object.create(nsStack[nsStack.length - 1]);
+      const attrs = parseAttributes(attrRegion, i + 1 + name.length, locate, errors);
+
+      // Build this element's namespace scope (copy parent, then add xmlns decls).
+      const scope = new Map(nsStack[nsStack.length - 1]);
       for (const a of attrs) {
-        if (a.name === 'xmlns') scope[''] = decodeEntities(a.value);
-        else if (a.prefix === 'xmlns') scope[a.local] = decodeEntities(a.value);
+        if (a.name === 'xmlns') scope.set('', decodeEntities(a.value));
+        else if (a.prefix === 'xmlns') scope.set(a.local, decodeEntities(a.value));
       }
       // Resolve the element's own prefix.
       const q = splitQName(name);
-      if (q.prefix && scope[q.prefix] === undefined) {
+      if (q.prefix && !scope.has(q.prefix)) {
         err(`namespace prefix "${q.prefix}" is not bound`, i);
       }
       // Resolve prefixed attributes (unprefixed attrs are in no namespace).
       for (const a of attrs) {
-        if (a.prefix && a.prefix !== 'xmlns' && scope[a.prefix] === undefined) {
+        if (a.prefix && a.prefix !== 'xmlns' && !scope.has(a.prefix)) {
           err(`namespace prefix "${a.prefix}" is not bound (attribute "${a.name}")`, i);
         }
       }
@@ -320,73 +371,113 @@ function escAttr(rawVal) {
   return rawVal.indexOf('"') === -1 ? rawVal : rawVal.replace(/"/g, '&quot;');
 }
 
-function serializeNode(node, depth, opt, out) {
-  const pad = opt.minify ? '' : opt.indent.repeat(depth);
-  const nl = opt.minify ? '' : '\n';
-
-  switch (node.type) {
-    case 'decl':
-      out.push(pad + '<?xml ' + node.value.trim() + '?>');
-      return;
-    case 'pi':
-      out.push(pad + '<?' + node.target + (node.value ? ' ' + node.value : '') + '?>');
-      return;
-    case 'comment':
-      out.push(pad + '<!--' + node.value + '-->');
-      return;
-    case 'doctype':
-      out.push(pad + '<!' + node.value + '>');
-      return;
-    case 'cdata':
-      out.push(pad + '<![CDATA[' + node.value + ']]>');
-      return;
-    case 'text': {
-      const t = node.value.trim();
-      if (t) out.push(pad + t);
-      return;
-    }
-    case 'element':
-      break;
-    default:
-      return;
-  }
-
-  let open = '<' + node.name;
-  for (const a of node.attrs) open += ' ' + a.name + '="' + escAttr(a.value) + '"';
-
-  const kids = node.children;
-  const meaningful = kids.filter((k) => !(k.type === 'text' && k.value.trim() === ''));
-
-  if (meaningful.length === 0) {
-    out.push(pad + open + '/>');
-    return;
-  }
-
-  // Elements, comments and PIs force a multi-line block; an element whose only
-  // meaningful content is text and/or CDATA stays inline (<a>x</a>).
-  const hasBlockChild = meaningful.some((k) => k.type === 'element' || k.type === 'comment' || k.type === 'pi');
-  if (!hasBlockChild) {
-    let body = '';
-    for (const k of meaningful) {
-      body += k.type === 'cdata' ? '<![CDATA[' + k.value + ']]>' : k.value.trim();
-    }
-    out.push(pad + open + '>' + body + '</' + node.name + '>');
-    return;
-  }
-
-  out.push(pad + open + '>');
-  for (const k of meaningful) serializeNode(k, depth + 1, opt, out);
-  out.push(pad + '</' + node.name + '>');
+function isWsText(node) {
+  return node.type === 'text' && node.value.trim() === '';
 }
 
+// Effective xml:space for an element's own content, given the inherited flag.
+function preserveFor(node, inherited) {
+  for (const a of node.attrs) {
+    if (a.name === 'xml:space') {
+      if (a.value === 'preserve') return true;
+      if (a.value === 'default') return false;
+    }
+  }
+  return inherited;
+}
+
+// Render a node fully inline (no indentation/newlines), preserving significant
+// whitespace verbatim. Recurses for child elements — used for mixed content,
+// xml:space="preserve", and elements whose content is only text/CDATA.
+function inlineXml(node, preserve) {
+  switch (node.type) {
+    case 'text': return node.value;
+    case 'cdata': return '<![CDATA[' + node.value + ']]>';
+    case 'comment': return '<!--' + node.value + '-->';
+    case 'pi': return '<?' + node.target + (node.value ? ' ' + node.value : '') + '?>';
+    case 'decl': return '<?xml ' + node.value.trim() + '?>';
+    case 'doctype': return '<!' + node.value + '>';
+    case 'element': break;
+    default: return '';
+  }
+  let s = '<' + node.name;
+  for (const a of node.attrs) s += ' ' + a.name + '="' + escAttr(a.value) + '"';
+  const cp = preserveFor(node, preserve);
+  const kids = node.children;
+  const nonWs = kids.filter((k) => !isWsText(k));
+  // Empty content collapses to a self-closing tag — but under xml:space="preserve"
+  // even whitespace-only content is significant and must be kept.
+  if (nonWs.length === 0 && !(cp && kids.some((k) => k.type === 'text'))) return s + '/>';
+  // A lone text child gets its surrounding whitespace trimmed (the simple
+  // <a>x</a> case) unless we are preserving.
+  if (!cp && kids.length === 1 && kids[0].type === 'text') {
+    return s + '>' + kids[0].value.trim() + '</' + node.name + '>';
+  }
+  // Preserve, or significant text present → emit every child verbatim (keep
+  // whitespace nodes too when preserving); otherwise drop indentation-only text.
+  const sigText = kids.some((k) => k.type === 'text' && k.value.trim() !== '');
+  const src = cp || sigText ? kids : nonWs;
+  let body = '';
+  for (const k of src) body += inlineXml(k, cp);
+  return s + '>' + body + '</' + node.name + '>';
+}
+
+// A non-element node as one padded line (top-level / block context).
+function leafLine(node, pad) {
+  switch (node.type) {
+    case 'decl': return pad + '<?xml ' + node.value.trim() + '?>';
+    case 'pi': return pad + '<?' + node.target + (node.value ? ' ' + node.value : '') + '?>';
+    case 'comment': return pad + '<!--' + node.value + '-->';
+    case 'doctype': return pad + '<!' + node.value + '>';
+    case 'cdata': return pad + '<![CDATA[' + node.value + ']]>';
+    case 'text': { const t = node.value.trim(); return t ? pad + t : null; }
+    default: return null;
+  }
+}
+
+// Iterative (explicit-stack) walk so deeply-nested element-only documents never
+// overflow the call stack. An element is either emitted inline (single line) or
+// opened as a block whose children are pushed back onto the work stack.
 function serializeDocument(document, options) {
   const opt = {
     minify: !!(options && options.minify),
     indent: options && typeof options.indent === 'string' ? options.indent
       : ' '.repeat(options && Number.isInteger(options.indentSize) ? options.indentSize : 2),
   };
+  const padOf = (d) => (opt.minify ? '' : opt.indent.repeat(d));
   const out = [];
-  for (const child of document.children) serializeNode(child, 0, opt, out);
+  const work = [];
+  for (let i = document.children.length - 1; i >= 0; i--) {
+    work.push({ node: document.children[i], depth: 0, preserve: false });
+  }
+  while (work.length) {
+    const item = work.pop();
+    if (item.close) { out.push(padOf(item.depth) + '</' + item.name + '>'); continue; }
+    const { node, depth, preserve } = item;
+    if (node.type !== 'element') {
+      const line = leafLine(node, padOf(depth));
+      if (line !== null) out.push(line);
+      continue;
+    }
+    const cp = preserveFor(node, preserve);
+    const kids = node.children;
+    const sigText = kids.some((k) => k.type === 'text' && k.value.trim() !== '');
+    const nonWs = kids.filter((k) => !isWsText(k));
+    const hasBlockKid = nonWs.some((k) => k.type === 'element' || k.type === 'comment' || k.type === 'pi');
+    // Block layout only for element-only content (no significant text, not under
+    // preserve). Everything else stays inline so significant whitespace survives.
+    if (!cp && !sigText && hasBlockKid) {
+      let open = '<' + node.name;
+      for (const a of node.attrs) open += ' ' + a.name + '="' + escAttr(a.value) + '"';
+      out.push(padOf(depth) + open + '>');
+      work.push({ close: true, name: node.name, depth });
+      for (let k = nonWs.length - 1; k >= 0; k--) {
+        work.push({ node: nonWs[k], depth: depth + 1, preserve: cp });
+      }
+    } else {
+      out.push(padOf(depth) + inlineXml(node, preserve));
+    }
+  }
   return opt.minify ? out.join('') : out.join('\n');
 }
 

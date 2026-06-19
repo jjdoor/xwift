@@ -14,3 +14,10 @@ Initial release.
   large files.
 - Open via file picker / drag-and-drop / paste, or format the current XML page.
 - Zero data collection, minimal permissions; ships to Chrome, Edge, Firefox.
+- Hardened by an adversarial pre-ship audit: mixed-content and text-adjacent-to-
+  CDATA whitespace is preserved (pretty + minify); `xml:space="preserve"` is
+  honored; DOCTYPE quoted `]`/`>` parsed correctly; serialization is iterative
+  (no stack overflow on deeply-nested documents); namespace validation can't be
+  fooled by prefixes named like `toString`/`__proto__`; illegal char refs, a
+  leading BOM, lone-CR line counting, bare `&`, stray `/`, and literal `]]>` in
+  content are all handled. 57 unit tests + real Chrome/Firefox E2E.
