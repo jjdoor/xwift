@@ -1,0 +1,7 @@
+{
+  "homepage": "https://github.com/jjdoor/xwift",
+  "support_url": "https://github.com/jjdoor/xwift/issues",
+  "summary": "View, format & validate XML fast — even big files. Collapsible tree, jumps to errors. Zero data collection, no account.",
+  "categories": ["other"],
+  "license": "MIT"
+}

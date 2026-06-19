@@ -79,7 +79,8 @@ async function boot() {
       }
     } catch (e) { /* fall through to empty state */ }
   }
-  showEmpty();
+  // Only show the empty state if nothing was loaded while boot was awaiting.
+  if (!state.tree) showEmpty();
 }
 
 async function loadPrefs() {
