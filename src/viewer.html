@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Xwift — XML Viewer</title>
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+  <header class="bar">
+    <span class="brand">Xwift</span>
+    <div class="seg" id="view-toggle" role="tablist" aria-label="View">
+      <button data-view="tree" class="on" role="tab">Tree</button>
+      <button data-view="source" role="tab">Source</button>
+    </div>
+    <span class="bar-group" id="tree-tools" hidden>
+      <button id="expand-all" title="Expand everything">Expand all</button>
+      <button id="collapse-all" title="Collapse everything">Collapse all</button>
+    </span>
+    <span class="bar-group" id="source-tools" hidden>
+      <label>Indent
+        <select id="indent">
+          <option value="2">2 spaces</option>
+          <option value="4">4 spaces</option>
+          <option value="tab">Tab</option>
+        </select>
+      </label>
+      <label class="chk"><input type="checkbox" id="minify"> Minify</label>
+    </span>
+    <span class="spacer"></span>
+    <span class="stats" id="stats" aria-live="polite"></span>
+    <button id="copy">Copy</button>
+    <button id="open">Open file…</button>
+    <input type="file" id="file" accept=".xml,.xsl,.xslt,.svg,.rss,.atom,.xsd,.wsdl,.pom,.plist,text/xml,application/xml" hidden>
+  </header>
+
+  <div id="errors" class="errors" hidden></div>
+
+  <main id="stage">
+    <section id="empty" class="empty">
+      <div class="drop" id="drop">
+        <h1>Drop an XML file here</h1>
+        <p>or <button class="link" id="open2">choose a file</button> — it never leaves your browser.</p>
+        <details>
+          <summary>Paste XML instead</summary>
+          <textarea id="paste" placeholder="&lt;paste your XML here&gt;" spellcheck="false"></textarea>
+          <button id="paste-go">View</button>
+        </details>
+      </div>
+    </section>
+    <section id="tree" class="tree" hidden></section>
+    <pre id="source" class="source" hidden><span class="gutter" id="gutter"></span><code id="code"></code></pre>
+  </main>
+
+  <script src="xmlcore.js"></script>
+  <script src="viewer.js"></script>
+</body>
+</html>

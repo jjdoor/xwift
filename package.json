@@ -1,0 +1,20 @@
+{
+  "name": "xwift",
+  "version": "0.1.0",
+  "private": true,
+  "description": "View, format, and validate XML fast — even big files. Zero dependencies, zero data collection, minimal permissions.",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --test",
+    "build": "node build.js",
+    "submit:init": "publish-extension init",
+    "submit": "publish-extension",
+    "submit:firefox": "set -a; [ -f .env.submit ] && . ./.env.submit; set +a; node build.js && web-ext sign --channel=listed --source-dir=dist/firefox --artifacts-dir=dist --amo-metadata=store-assets/amo-metadata.json"
+  },
+  "license": "MIT",
+  "author": "jjdoor",
+  "devDependencies": {
+    "publish-browser-extension": "^4.0.5",
+    "web-ext": "^10.4.0"
+  }
+}
